@@ -203,7 +203,12 @@ public class GenerateBulkAction(
                 continue;
             }
 
-            if (modelNames == null || modelNames.Length == 0)
+            if (IsTemplateOnly(cuteContentGenerateEntry))
+            {
+                // No model: the rendered prompt is the value (e.g. a name built from other fields).
+                await ProcessQueryResultsTemplateOnly(cuteContentGenerateEntry, queryResult, displayActions, progressUpdater, testOnly);
+            }
+            else if (modelNames == null || modelNames.Length == 0)
             {
                 switch (_operation)
                 {
@@ -581,6 +586,71 @@ public class GenerateBulkAction(
         }
     }
 
+    // A deploymentModel of "template" means the prompt is a Scriban template whose rendered
+    // output is written to the field as-is, with no AI call.
+    internal const string TemplateOnlyModel = "template";
+
+    private static bool IsTemplateOnly(CuteContentGenerate cuteContentGenerateEntry) =>
+        TemplateOnlyModel.Equals(cuteContentGenerateEntry.DeploymentModel?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    private async Task ProcessQueryResultsTemplateOnly(CuteContentGenerate cuteContentGenerateEntry, JArray queryResult,
+        DisplayActions displayActions,
+        Action<int, int>? progressUpdater,
+        bool testOnly)
+    {
+        var scriptObject = CreateScriptObject();
+
+        var promptTemplate = Template.Parse(cuteContentGenerateEntry.Prompt);
+
+        var variableName = cuteContentGenerateEntry.CuteDataQueryEntry.VariablePrefix.Trim('.');
+
+        var recordNum = 1;
+        var recordTotal = queryResult.Count;
+
+        foreach (var entry in queryResult.Cast<JObject>())
+        {
+            progressUpdater?.Invoke(recordNum++, recordTotal);
+
+            var entryKey = entry["key"]?.Value<string>() ?? "(unknown entry key)";
+            var entryTitle = entry["title"]?.Value<string>() ?? entry["name"]?.Value<string>() ?? "(unknown entry title)";
+            var entryId = entry.SelectToken("$.sys.id")?.Value<string>() ?? "(unknown entry id)";
+
+            try
+            {
+                scriptObject.SetValue(variableName, entry, true);
+
+                var result = FixFormatting(RenderTemplate(scriptObject, promptTemplate));
+
+                displayActions.DisplayAlert?.Invoke($"[{entryKey}] : [{entryTitle}]");
+                DisplayLines(result, displayActions.DisplayNormal);
+                displayActions.DisplayBlankLine?.Invoke();
+
+                if (!testOnly)
+                {
+                    await UpdateContentfulEntry(cuteContentGenerateEntry, entry, result, displayActions);
+                }
+            }
+            catch (Exception ex)
+            {
+                var errorMessage = ex.Message.Length > 100 ? ex.Message[..100] + "..." : ex.Message;
+                _failures.Add(new GenerationFailure
+                {
+                    EntryKey = entryKey,
+                    EntryTitle = entryTitle,
+                    EntryId = entryId,
+                    ErrorMessage = errorMessage,
+                    Stage = "Template Processing",
+                    Exception = ex
+                });
+                displayActions.DisplayAlert?.Invoke($"❌ Template processing failed: {errorMessage}");
+            }
+            finally
+            {
+                scriptObject.Remove(variableName);
+            }
+        }
+    }
+
     private async Task ProcessQueryResults(CuteContentGenerate cuteContentGenerateEntry, JArray queryResult,
         DisplayActions displayActions,
         Action<int, int>? progressUpdater,
@@ -681,7 +751,7 @@ public class GenerateBulkAction(
                 string promptResult;
                 try
                 {
-                    promptResult = FixFormatting(await SendPromptToModel(chatClient, chatCompletionOptions, systemMessage, prompt));
+                    promptResult = FixFormatting(await SendPromptWithContentFilterFallback(chatClient, chatCompletionOptions, systemMessage, prompt, cuteContentGenerateEntry, displayActions));
                     DisplayLines(promptResult, displayActions.DisplayNormal);
                 }
                 catch (Exception ex)
@@ -1107,7 +1177,7 @@ public class GenerateBulkAction(
         {
             progressUpdater?.Invoke(jobNum++, jobTotal);
 
-            job.GenerateTask = SendPromptToModel(chatClient, chatCompletionOptions, job.SystemMessage, job.Prompt);
+            job.GenerateTask = SendPromptWithContentFilterFallback(chatClient, chatCompletionOptions, job.SystemMessage, job.Prompt, cuteContentGenerateEntry, displayActions);
 
             taskList.Add(job);
 
@@ -1756,6 +1826,53 @@ public class GenerateBulkAction(
         };
     }
 
+    /// <summary>
+    /// Azure OpenAI's content filter sometimes blocks harmless prompts (for example place data near a centre).
+    /// When that happens and the cuteContentGenerate entry has a fallbackModel, the same prompt is retried
+    /// once on that model (pick one that is not behind the Azure filter, e.g. a Claude model).
+    /// </summary>
+    private async Task<string> SendPromptWithContentFilterFallback(ChatClient chatClient, ChatCompletionOptions chatCompletionOptions,
+        string systemMessage, string prompt, CuteContentGenerate cuteContentGenerateEntry, DisplayActions? displayActions)
+    {
+        try
+        {
+            return await SendPromptToModel(chatClient, chatCompletionOptions, systemMessage, prompt);
+        }
+        catch (Exception ex) when (IsContentFilterError(ex))
+        {
+            var fallbackModel = cuteContentGenerateEntry.FallbackModel?.Trim();
+
+            if (string.IsNullOrEmpty(fallbackModel))
+            {
+                throw;
+            }
+
+            displayActions?.DisplayAlert?.Invoke($"Content filter blocked the prompt - retrying once on {fallbackModel}");
+
+            // Claude rejects temperature and top_p together, so the retry only carries the token limit and temperature.
+            var fallbackOptions = new ChatCompletionOptions();
+            if (cuteContentGenerateEntry.MaxTokenLimit.HasValue)
+            {
+                fallbackOptions.MaxOutputTokenCount = cuteContentGenerateEntry.MaxTokenLimit;
+            }
+            if (cuteContentGenerateEntry.Temperature.HasValue)
+            {
+                fallbackOptions.Temperature = (float)cuteContentGenerateEntry.Temperature;
+            }
+
+            var fallbackClient = CreateChatClient(fallbackModel);
+            return await SendPromptToModel(fallbackClient, fallbackOptions, systemMessage, prompt);
+        }
+    }
+
+    internal static bool IsContentFilterError(Exception ex)
+    {
+        var message = ex.ToString();
+        return message.Contains("ContentPolicyViolation", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("content management policy", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("content_filter", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static async Task<string> SendPromptToModel(ChatClient chatClient, ChatCompletionOptions chatCompletionOptions, string systemMessage, string prompt)
     {
         List<ChatMessage> messages = [
@@ -1886,6 +2003,11 @@ public class GenerateBulkAction(
             if (failure.Exception != null)
             {
                 displayActions.DisplayDim?.Invoke($"Details: {failure.Exception.GetType().Name}");
+                // The short message hides the cause (e.g. which content-filter category fired), so show it in full here.
+                if (failure.Exception.Message.Length > failure.ErrorMessage.Length - 3)
+                {
+                    DisplayLines(failure.Exception.Message, displayActions.DisplayDim);
+                }
             }
             displayActions.DisplayBlankLine?.Invoke();
         }

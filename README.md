@@ -1,4 +1,4 @@
-[![Nuget][version-shield]][version-url][![contributors][contributors-shield]][contributors-url][![issues][issues-shield]][issues-url][![stars][stars-shield]][stars-url][![build][build-shield]][build-url][![forks][forks-shield]][forks-url]
+﻿[![Nuget][version-shield]][version-url][![contributors][contributors-shield]][contributors-url][![issues][issues-shield]][issues-url][![stars][stars-shield]][stars-url][![build][build-shield]][build-url][![forks][forks-shield]][forks-url]
 
 <br /><div align="center"><a href="https://github.com/andresharpe/cute"><img src="https://raw.githubusercontent.com/andresharpe/cute/master/docs/images/cute-logo-v2.png" alt="Logo" width="370"></a></div>
 <br />
@@ -487,6 +487,7 @@ A `cuteContentGenerate` entry has an id, a system message, a prompt, points to a
 |systemMessage|Used to communicate instructions or provide context to the model at the beginning of a conversation.|
 |prompt|A question or instruction that you issue to ChatGPT. This *prompt* is used to generate an appropriate response.|
 |deploymentModel|Select which Large Language Model (LLM) is used for your interaction.|
+|fallbackModel|Optional. A model to retry on once when the deployment model's content filter rejects a prompt (for example `claude-sonnet-5-5`).|
 |maxTokenLimit|The maximum tokens to be used for the interaction|
 |temperature|Controls the randomness of the generated response. A higher temperature value increases randomness, making the responses more diverse and creative, while a lower value makes them more focused and deterministic.|
 |topP|Controls the diversity of the generated output by truncating the probability distribution of words. It functions as a filter to determine the number of words or phrases the language model examines while predicting the next word. For instance, when the Top P value is set at 0.4, the model only considers 40% of the most probable words or phrases. A higher Top P value results in more diverse creative responses. A lower value will result in more focused and coherent responses.|
@@ -818,18 +819,26 @@ If it's the first time you're using the content generation feature of ***cute***
 
 ### Google Places functions for prompts
 
+**Content filter fallback.** If Azure OpenAI's content filter rejects a `content generate` prompt and the `cuteContentGenerate` entry has a `fallbackModel` (for example `claude-sonnet-5-5`), Cute retries that one prompt once on that model. Leave `fallbackModel` empty to fail as before.
+
 Prompts can call two Google-backed functions so the model works from verified places and walking distances rather than its own memory. Both need `Cute__GoogleApiKey` with **Places API (New)** and **Routes API** enabled (Geocoding API is optional and only adds the district name).
 
 | Function | What it returns |
 |---|---|
 | `{{ cute.nearby_places lat lon [radius_m=500] [transit_radius_m=1500] [language_code] }}` | The district, then the most-reviewed landmarks inside `radius_m` plus the nearest stations inside `transit_radius_m`, each with type, Google review count and walking distance. Large areas (parks, campuses, stadiums) are flagged because Google measures to a pin in the middle. |
-| `{{ cute.nearby_unique_names lat lon [radius_km=25] [exclude_entry_id] }}` | The `uniqueName` values already used by other `dataLocation` entries within `radius_km` (read through the Management API, so draft names written earlier in the same run are included). |
+| `{{ cute.nearby_unique_names lat lon [radius_km=25] [exclude_entry_id] [area_radius_km=5] }}` | The `uniqueName` values already used by other `dataLocation` entries within `radius_km` (read through the Management API, so draft names written earlier in the same run are included). Each name also shows how it is compared for uniqueness (no leading article, accents or hyphens: "La Part-Dieu" = "Part-Dieu"), and centres within `area_radius_km` show the areas Google places them in. |
+| `{{ cute.location_profile lat lon [address] [language_code] }}` | What Google's address components say the point is inside: building (premise), airport, neighbourhood, sublocality, locality and street. Used to decide whether a centre can be named after its area, and to find the building's own name. Needs the Geocoding API. |
+| `{{ cute.google_name brand name city [area_name] }}` | The Google Business Profile name: "Brand - Name - City". At an airport (`area_name` contains "Airport") the airport replaces the city; if the name already contains the city it is written once ("Regus - Kalmar"). No Google call. |
+| `{{ cute.area_name_check lat lon [area_name] [exclude_entry_id] [area_radius_km=5] [name_radius_km=25] [neighbour_radius_km=0.5] }}` | Decides in code whether a centre may be named after its area and ends with a `VERDICT: YES/NO` line for the prompt. YES only when Google places the centre inside the area, no other open IWG centre within `area_radius_km` has the same area, no IWG centre within `name_radius_km` is already called that, and no other IWG centre is within `neighbour_radius_km` (any area) (a town with one centre passes, so the town is the name). If `area_name` is blank, Google's most specific area is checked. Needs the Geocoding API. |
+| `{{ cute.nearby_areas lat lon [radius_km=1] [exclude_entry_id] }}` | The `areaName` values used by IWG centres within `radius_km`, with how many centres use each, the nearest one, and whether Google confirms this centre is inside it. Used by the area job to reuse a nearby centre's area with the same spelling. Needs the Geocoding API. |
 | `{{ cute.nearby_car_parks lat lon [radius_m=3219] [language_code] }}` | Up to 12 operational car parks within `radius_m` (2 miles maximum, straight-line), nearest walk first, each with its Google place id, type, address, and walking distance and time to the centre. |
 | `{{ cute.nearby_facilities lat lon [radius_m=1609] [language_code] }}` | Cafes, restaurants, bars and gyms within `radius_m` (1 mile maximum, straight-line): up to 20 of each, most popular first, each with its Google place id, type, rating, review count, price level and distance. A place found under several types is listed once. |
 | `{{ cute.google_reviews dataLocation }}` | The centre's Google reviews from Uberall that the model must check, one JSON object per line (`id`, `date`, `text`). Never includes the rating or the author. Needs `locationNumber` in the query. |
 | `{{ cute.review_building_facts dataLocation }}` | Name, address, 24/7 access, amenity names and up to 10 transit items, for the model to check reviews against. Nothing personal. |
 
-The `DataLocation.AllLocations.UniqueName` generate entry uses both to give each new centre a single, unique, place-based `uniqueName`:
+Set a `cuteContentGenerate` entry's `deploymentModel` to `template` to skip the model: the rendered prompt is written to the field as-is (used by `DataLocation.AllLocations.GoogleName`).
+
+Run the location naming jobs in this order, each only filling empty fields: `DataLocation.AllLocations.AreaName`, `DataLocation.AllLocations.UniqueName`, then `DataLocation.AllLocations.GoogleName`.
 
 ```powershell
 cute content generate --key DataLocation.AllLocations.UniqueName --operation GenerateSingle --apply
