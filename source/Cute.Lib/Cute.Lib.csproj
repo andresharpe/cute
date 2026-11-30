@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
 	<RootNamespace>Cute.Lib</RootNamespace>
     <Nullable>enable</Nullable>
@@ -24,7 +24,7 @@
     <PackageReference Include="GraphQL-Parser" Version="9.5.0" />
     <PackageReference Include="Html2Markdown" Version="7.0.5.14" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="6.0.2" />
-    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="9.0.6" />
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.15" />
     <PackageReference Include="MySql.Data" Version="9.3.0" />
     <PackageReference Include="NCrontab.Scheduler.AspNetCore" Version="1.2.10" />
     <PackageReference Include="Nox.Cron" Version="8.0.5" />
@@ -36,7 +36,9 @@
     <PackageReference Include="Serilog.Sinks.OpenTelemetry" Version="4.2.0" />
     <PackageReference Include="SharpCompress" Version="0.48.0" />
     <PackageReference Include="SharpZipLib" Version="1.4.2" />
-    <PackageReference Include="System.IO.Hashing" Version="9.0.6" />
+    <!-- Pin patched transitive dependency of Microsoft.Data.SqlClient (NuGet audit) -->
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.15" />
+    <PackageReference Include="System.IO.Hashing" Version="10.0.15" />
     <PackageReference Include="TextCopy" Version="6.2.1" />
     <PackageReference Include="YamlDotNet" Version="16.3.0" />
   </ItemGroup>

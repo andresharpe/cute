@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        dotnet-version: ['9.x']
+        dotnet-version: ['10.x']
     steps:
       - uses: actions/checkout@v5
         with:

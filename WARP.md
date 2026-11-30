@@ -4,7 +4,7 @@ This file provides guidance to WARP (warp.dev) when working with code in this re
 
 ## Project Overview
 
-**Cute** is a cross-platform CLI tool that brings advanced features including bulk operations, web server mode, AI generation, and language translation to working with Contentful CMS. It's a .NET 9 global tool distributed via NuGet.
+**Cute** is a cross-platform CLI tool that brings advanced features including bulk operations, web server mode, AI generation, and language translation to working with Contentful CMS. It's a .NET 10 global tool distributed via NuGet.
 
 ### Key Capabilities
 - Download/upload content in multiple formats (Excel, CSV, TSV, JSON, YAML)
@@ -104,7 +104,7 @@ dotnet build --verbosity normal
 - Bulk operations with progress reporting via Spectre.Console
 
 ### Key Technologies & Dependencies
-- **.NET 9** - Target framework
+- **.NET 10** - Target framework
 - **Spectre.Console** - CLI framework and rich terminal UI
 - **Contentful.csharp** - Official Contentful SDK
 - **Azure.AI.OpenAI** - AI content generation
