@@ -380,44 +380,59 @@ public partial class CuteFunctions
 
     /// <summary>
     /// Lists the uniqueName values already used by other centres near a point, so a new name
-    /// can be kept unique. Reads preview (draft) content, so names written earlier in the same
-    /// run are included. Scriban: {{ cute.nearby_unique_names lat lon 25 dataLocation.sys.id }}
+    /// can be kept unique. Reads through the Management API, so draft names written earlier in
+    /// the same run are included. Centres within <paramref name="areaRadiusKm"/> also show the
+    /// areas Google places them in, so the naming rules can tell whether an area is already
+    /// taken. Each name also shows the form it is compared in (no leading article, accents or
+    /// hyphens). Scriban: {{ cute.nearby_unique_names lat lon 25 dataLocation.sys.id 5 }}
     /// </summary>
-    public static string NearbyUniqueNames(object latitude, object longitude, double radiusKm = 25, string? excludeEntryId = null)
+    public static string NearbyUniqueNames(object latitude, object longitude, double radiusKm = 25, string? excludeEntryId = null, double areaRadiusKm = 5)
     {
         var lat = ToCoordinate(latitude, nameof(latitude));
         var lon = ToCoordinate(longitude, nameof(longitude));
 
-        var locale = ContentfulConnection.GetDefaultLocaleAsync().GetAwaiter().GetResult().Code;
+        var apiKey = GoogleApiKey;
 
         // Management API: supports the [within] location filter (GraphQL delivery does not) and
         // returns the latest draft values, so names written earlier in the same run are seen.
-        var entryQuery = new EntryQuery.Builder()
-            .WithContentType("dataLocation")
-            .WithIncludeLevels(0)
-            .WithQueryString(string.Create(CultureInfo.InvariantCulture,
-                $"fields.latLon[within]={lat},{lon},{radiusKm}&fields.uniqueName[exists]=true&select=sys,fields.name,fields.uniqueName"))
-            .Build();
-
-        string? FieldValue(Entry<JObject> entry, string field) =>
-            entry.Fields?[field]?[locale]?.Value<string>();
-
-        var items = ContentfulConnection.GetManagementEntries<Entry<JObject>>(entryQuery)
-            .ToBlockingEnumerable()
-            .Select(e => e.Entry)
-            .Where(e => e.SystemProperties.Id != excludeEntryId)
-            .Select(e => new
-            {
-                UniqueName = FieldValue(e, "uniqueName")?.Trim(),
-                Name = FieldValue(e, "name"),
-            })
-            .Where(i => !string.IsNullOrWhiteSpace(i.UniqueName) && !IsClosedCentre(i.Name) && !IsClosedCentre(i.UniqueName))
+        var items = GetNearbyCentres(lat, lon, radiusKm, excludeEntryId, requireUniqueName: true)
             .OrderBy(i => i.UniqueName, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         if (items.Count == 0) return "- none";
 
-        return string.Join('\n', items.Select(i => $"- {i.UniqueName} (centre: {i.Name})"));
+        var lines = new List<string>();
+
+        foreach (var i in items)
+        {
+            var line = new StringBuilder($"- {i.UniqueName}");
+
+            var normalised = NormaliseName(i.UniqueName);
+            if (!normalised.Equals(i.UniqueName, StringComparison.OrdinalIgnoreCase))
+            {
+                line.Append($" (compared as \"{normalised}\")");
+            }
+
+            // Areas only matter for centres close enough to share one. Use the stored areaName;
+            // otherwise ask Google (cached, so each centre is looked up once per run).
+            var withinAreaRadius = i.DistanceKm is double distance && distance <= areaRadiusKm;
+
+            if (withinAreaRadius && !string.IsNullOrWhiteSpace(i.AreaName))
+            {
+                line.Append($" | area: {i.AreaName}");
+            }
+            else if (withinAreaRadius && !string.IsNullOrWhiteSpace(apiKey))
+            {
+                var chain = GetLocationAreas(apiKey, i.Lat!.Value, i.Lon!.Value, null).AreaChain.ToList();
+                line.Append($" | area (Google, not yet set): {(chain.Count > 0 ? string.Join(" > ", chain) : "unknown")}");
+            }
+
+            line.Append($" | centre: {i.Name}");
+
+            lines.Add(line.ToString());
+        }
+
+        return string.Join('\n', lines);
     }
 
     // Closed centres free their name; they are marked 'zz...' and/or '(Closed)' in Contentful.

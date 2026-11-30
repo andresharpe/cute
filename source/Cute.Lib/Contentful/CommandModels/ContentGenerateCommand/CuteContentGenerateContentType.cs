@@ -39,7 +39,12 @@ public class CuteContentGenerateContentType
 
             new FieldBuilder("deploymentModel", FieldType.Symbol)
                 .IsRequired()
-                .ValidateInValues(["dep-gpt-4-32k","dep-gpt-4","dep-gpt-4o"])
+                .ValidateInValues(["gpt-5-mini","gpt-5.4","template"])
+                .Build(),
+
+            // Optional. Used once for a prompt the main model's content filter rejects.
+            new FieldBuilder("fallbackModel", FieldType.Symbol)
+                .ValidateInValues(["claude-sonnet-5-5","claude-haiku-5-5","claude-opus-5-5"])
                 .Build(),
 
             new FieldBuilder("maxTokenLimit", FieldType.Integer)
