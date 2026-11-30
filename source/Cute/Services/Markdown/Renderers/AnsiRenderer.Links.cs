@@ -1,6 +1,7 @@
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
 using Spectre.Console;
+using StbImageSharp;
 
 namespace Cute.Services.Markdown.Console.Renderers;
 
@@ -68,16 +69,10 @@ public partial class AnsiRenderer
         try
         {
             var data = File.Exists(url)
-                ? OpenImage(url)
-                : DownloadImage(url);
+                ? File.ReadAllBytes(url)
+                : _client.GetByteArrayAsync(url).Result;
 
-            if (data is null)
-            {
-                throw new Exception("Cannot download image");
-            }
-
-            var image = new CanvasImage(data);
-            _console.Write(image);
+            _console.Write(ToCanvas(ImageResult.FromMemory(data, ColorComponents.RedGreenBlueAlpha)));
         }
         catch
         {
@@ -85,9 +80,27 @@ public partial class AnsiRenderer
         }
     }
 
-    private Stream? OpenImage(string path) => new FileInfo(path).OpenRead();
+    // Nearest-neighbour downscale to the console width, so a huge image doesn't build a huge canvas.
+    private Canvas ToCanvas(ImageResult image)
+    {
+        var scale = Math.Max(1.0, (double)image.Width / Math.Max(1, _console.Profile.Width / 2));
+        var canvas = new Canvas(Math.Max(1, (int)(image.Width / scale)), Math.Max(1, (int)(image.Height / scale)));
 
-    private Stream? DownloadImage(string url) => _client.GetStreamAsync(url).Result;
+        for (var y = 0; y < canvas.Height; y++)
+        {
+            for (var x = 0; x < canvas.Width; x++)
+            {
+                var i = ((int)(y * scale) * image.Width + (int)(x * scale)) * 4;
+
+                if (image.Data[i + 3] > 0) // leave transparent pixels as console background
+                {
+                    canvas.SetPixel(x, y, new Color(image.Data[i], image.Data[i + 1], image.Data[i + 2]));
+                }
+            }
+        }
+
+        return canvas;
+    }
 
     private void WriteInlineLinkFallback(string label, string uri)
     {
