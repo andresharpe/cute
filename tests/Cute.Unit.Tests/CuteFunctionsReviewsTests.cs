@@ -307,14 +307,18 @@ public class CuteFunctionsReviewsTests
 
     // ---- Uberall --------------------------------------------------------------------------------------
 
-    private sealed class FakeUberall(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    private sealed class FakeUberall(Func<HttpRequestMessage, HttpResponseMessage> respond, bool async = false) : HttpMessageHandler
     {
         public List<HttpRequestMessage> Requests { get; } = [];
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Requests.Add(request);
-            return Task.FromResult(respond(request));
+            lock (Requests) Requests.Add(request);
+
+            // Like a real network: the caller's continuation resumes on another thread.
+            if (async) await Task.Delay(5, cancellationToken);
+
+            return respond(request);
         }
     }
 
@@ -344,9 +348,9 @@ public class CuteFunctionsReviewsTests
         },
     }.ToString();
 
-    private static FakeUberall UseUberall(Func<HttpRequestMessage, HttpResponseMessage> respond)
+    private static FakeUberall UseUberall(Func<HttpRequestMessage, HttpResponseMessage> respond, bool async = false)
     {
-        var fake = new FakeUberall(respond);
+        var fake = new FakeUberall(respond, async);
         CuteFunctions.UberallHttpClient = new HttpClient(fake);
         CuteFunctions.UberallApiKey = "test-key";
         CuteFunctions.UberallBaseUrl = "https://uberall.test";
@@ -603,6 +607,26 @@ public class CuteFunctionsReviewsTests
         CuteFunctions.StartGoogleReviewRun();
         CuteFunctions.GetGoogleReviewSkipReason(JObject.Parse($$"""{ "locationNumber": 5389, {{snapshot}}, "googleBusinessReviewExclusions": null }"""), Now)
             .Should().BeNull("a full run checks every centre");
+    }
+
+    [Fact]
+    public void ChangedRun_DoesNotDeadlock_WhenUberallAnswersAsynchronously()
+    {
+        // The changed search names centres by Uberall locationId, which needs the location list:
+        // loading that list must not wait on a lock the search is holding (it hung on 2 Dec).
+        UseUberall(r => r.RequestUri!.AbsolutePath == "/api/locations"
+            ? Json(Locations((11, "98"), (12, "5389")))
+            : r.RequestUri!.Query.Contains("minThreadActionDate")
+                ? Json(ChangedPage(1, 1, new JObject { ["id"] = 1, ["rating"] = 5.0, ["locationId"] = 11 }))
+                : Json(Page(1, 3, ("101", 5), ("102", 5), ("103", 4))), async: true);
+        CuteFunctions.StartGoogleReviewRun(Now.AddHours(-48));
+
+        const string snapshot = """ "googleBusinessReviewSnapshot": { "source": "Google reviews via Uberall" } """;
+        var run = Task.Run(() => CuteFunctions.GetGoogleReviewSkipReason(
+            JObject.Parse($$"""{ "locationNumber": 5389, {{snapshot}}, "googleBusinessReviewExclusions": null }"""), Now));
+
+        run.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue("the changed search must finish");
+        run.Result.Should().Be(CuteFunctions.ReviewNoRecentActivity);
     }
 
     [Fact]

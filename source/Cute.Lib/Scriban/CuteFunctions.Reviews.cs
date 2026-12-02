@@ -92,6 +92,9 @@ public partial class CuteFunctions
 
     private static IReadOnlySet<string>? _changedLocationNumbers;
 
+    // Its own lock: the search awaits Uberall, and must not hold _reviewRunLock while it does.
+    private static readonly object _reviewChangedLock = new();
+
     private static readonly JsonSerializerSettings _uberallJsonSettings = new() { DateParseHandling = DateParseHandling.None };
 
     /// <summary>
@@ -274,9 +277,15 @@ public partial class CuteFunctions
 
     private static IReadOnlySet<string> GetChangedLocationNumbers()
     {
-        lock (_reviewRunLock)
+        lock (_reviewChangedLock)
         {
-            return _changedLocationNumbers ??= FetchChangedUberallIdentifiers(_reviewChangedSince!.Value).GetAwaiter().GetResult();
+            if (_changedLocationNumbers is not null) return _changedLocationNumbers;
+
+            // Load the location list first, on this thread: the search's continuations run on other
+            // threads, and loading it from there would wait on a lock this thread holds (it hung on 2 Dec).
+            var identifierById = UberallIdentifiersById();
+
+            return _changedLocationNumbers = FetchChangedUberallIdentifiers(_reviewChangedSince!.Value, identifierById).GetAwaiter().GetResult();
         }
     }
 
@@ -784,14 +793,15 @@ public partial class CuteFunctions
     /// comment. One account-wide, paged search. Deleted reviews never appear here, so the full run
     /// still has to run regularly.
     /// </summary>
-    internal static async Task<IReadOnlySet<string>> FetchChangedUberallIdentifiers(DateTime sinceUtc)
+    internal static async Task<IReadOnlySet<string>> FetchChangedUberallIdentifiers(DateTime sinceUtc,
+        IReadOnlyDictionary<long, string>? identifierByUberallId = null)
     {
         const int pageSize = 50;
 
         var sinceMs = new DateTimeOffset(DateTime.SpecifyKind(sinceUtc, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
         var identifiers = new HashSet<string>(StringComparer.Ordinal);
         var seenPointIds = new HashSet<string>(StringComparer.Ordinal);
-        Dictionary<long, string>? identifierById = null;
+        IReadOnlyDictionary<long, string>? identifierById = identifierByUberallId;
         var reported = 0;
 
         ReviewProgress?.Invoke($"Uberall: searching for Google reviews with activity since {sinceUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)}Z...");
