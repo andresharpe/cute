@@ -47,7 +47,7 @@ public partial class CuteFunctions
     internal const int ReviewChangedDefaultLookbackHours = 48;
 
     /// <summary>More changed reviews than this means Uberall ignored the date filter: stop rather than page the whole account.</summary>
-    internal const int ReviewChangedMaxPoints = 20000;
+    internal const int ReviewChangedMaxPoints = 5000;
 
     private static readonly Regex _reviewChangedMode = new(@"cute\.google_reviews\s+dataLocation\s+[""']changed(?::(\d+))?[""']", RegexOptions.Compiled);
 
@@ -69,6 +69,10 @@ public partial class CuteFunctions
 
     [ScriptMemberIgnore]
     public static HttpClient UberallHttpClient { get; set; } = new() { Timeout = TimeSpan.FromSeconds(60) };
+
+    /// <summary>Progress lines for long Uberall steps (the account-wide search of a changed-only run). Set by the generate job.</summary>
+    [ScriptMemberIgnore]
+    public static Action<string>? ReviewProgress { get; set; }
 
     /// <summary>Waits between Uberall retries. Replaced in tests.</summary>
     [ScriptMemberIgnore]
@@ -790,6 +794,8 @@ public partial class CuteFunctions
         Dictionary<long, string>? identifierById = null;
         var reported = 0;
 
+        ReviewProgress?.Invoke($"Uberall: searching for Google reviews with activity since {sinceUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)}Z...");
+
         for (var page = 1; ; page++)
         {
             var json = await GetUberall($"/api/datapoints?dataPointTypes=REVIEW&directoryTypes=GOOGLE&minThreadActionDate={sinceMs}&max={pageSize}&page={page}");
@@ -823,8 +829,12 @@ public partial class CuteFunctions
                 identifiers.Add(identifier);
             }
 
+            ReviewProgress?.Invoke($"Uberall: page {page}, {seenPointIds.Count} of {reported} changed Google reviews, {identifiers.Count} centres so far");
+
             if (points.Count == 0 || seenPointIds.Count >= reported) break;
         }
+
+        ReviewProgress?.Invoke($"Uberall: {seenPointIds.Count} changed Google reviews at {identifiers.Count} centres.");
 
         return identifiers;
     }

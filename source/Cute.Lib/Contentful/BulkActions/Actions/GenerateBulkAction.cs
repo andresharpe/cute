@@ -18,6 +18,7 @@ using Scriban;
 using Scriban.Runtime;
 using System.ClientModel;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text;
 
 namespace Cute.Lib.Contentful.BulkActions.Actions;
@@ -161,6 +162,12 @@ public class GenerateBulkAction(
                 // as they are.
                 if (isReviewJob)
                 {
+                    // Sorting centres fetches each one's reviews from Uberall (about 2 calls a second): show it moving.
+                    if (totalRead % 250 == 0)
+                    {
+                        displayActions.DisplayDim?.Invoke($"Checked {totalRead} centres: {queryResult.Count} to evaluate, {reviewSkips.Count} left unchanged...");
+                    }
+
                     var skipReason = CuteFunctions.GetGoogleReviewSkipReason(entry, DateTime.UtcNow);
 
                     if (skipReason is not null)
@@ -1617,9 +1624,14 @@ public class GenerateBulkAction(
 
         CuteFunctions.StartGoogleReviewRun(changedSince);
 
+        CuteFunctions.ReviewProgress = displayActions.DisplayDim is { } dim ? line => dim(line) : null;
+
         if (changedSince is not null)
         {
-            displayActions.DisplayFormatted?.Invoke($"Changed-only run: centres with Google review activity since {changedSince:yyyy-MM-dd HH:mm}Z ({lookbackHours} hours), and centres with no snapshot yet.");
+            // DisplayFormatted highlights its arguments and ignores format strings: pass plain text.
+            var since = changedSince.Value.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + "Z";
+            var window = $"{lookbackHours} hours";
+            displayActions.DisplayFormatted?.Invoke($"Changed-only run: centres with Google review activity since {since} ({window}), and centres with no snapshot yet.");
             displayActions.DisplayBlankLine?.Invoke();
         }
     }
