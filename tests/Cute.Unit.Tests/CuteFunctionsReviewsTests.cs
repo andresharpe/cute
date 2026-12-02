@@ -554,12 +554,12 @@ public class CuteFunctionsReviewsTests
         var fake = UseUberall(r => r.RequestUri!.AbsolutePath == "/api/locations"
             ? Json(Locations((11, "98"), (12, "5389")))
             : r.RequestUri!.Query.Contains("page=1")
-                ? Json(ChangedPage(1, 3, Point(1, new JObject { ["id"] = 11 }), Point(2, new JObject { ["identifier"] = "6106" })))
-                : Json(ChangedPage(2, 3, Point(3, new JObject { ["id"] = 99 }))));
+                ? Json(ChangedPage(1, 4, Point(1, new JObject { ["id"] = 11 }), Point(2, new JObject { ["identifier"] = "6106" })))
+                : Json(ChangedPage(2, 4, Point(3, new JObject { ["id"] = 99 }), new JObject { ["id"] = 4, ["rating"] = 5.0, ["locationId"] = 12 })));
 
         var changed = await CuteFunctions.FetchChangedUberallIdentifiers(since);
 
-        changed.Should().BeEquivalentTo(["98", "6106", "uberall:99"]);
+        changed.Should().BeEquivalentTo(["98", "6106", "uberall:99", "5389"], "Uberall's own shape is a top-level locationId");
         var search = fake.Requests.First(r => r.RequestUri!.AbsolutePath == "/api/datapoints").RequestUri!.Query;
         search.Should().Contain($"minThreadActionDate={new DateTimeOffset(since).ToUnixTimeMilliseconds()}")
             .And.Contain("dataPointTypes=REVIEW").And.Contain("directoryTypes=GOOGLE").And.NotContain("locationIds");
