@@ -38,6 +38,18 @@ public partial class CuteFunctions
     internal const int ReviewSoftMaxChars = 900;
     internal const int ReviewMaxTransitItems = 10;
     internal const string ReviewExclusionsField = "googleBusinessReviewExclusions";
+    internal const string ReviewSnapshotField = "googleBusinessReviewSnapshot";
+
+    /// <summary>Skip reason, in a changed-only run, for a centre with a snapshot and no recent review activity.</summary>
+    internal const string ReviewNoRecentActivity = "no new review activity";
+
+    /// <summary>How far back a changed-only run looks when the prompt names no window: two days, so one missed night is caught.</summary>
+    internal const int ReviewChangedDefaultLookbackHours = 48;
+
+    /// <summary>More changed reviews than this means Uberall ignored the date filter: stop rather than page the whole account.</summary>
+    internal const int ReviewChangedMaxPoints = 20000;
+
+    private static readonly Regex _reviewChangedMode = new(@"cute\.google_reviews\s+dataLocation\s+[""']changed(?::(\d+))?[""']", RegexOptions.Compiled);
 
     internal static readonly string[] ReviewAllowedReasons =
     [
@@ -71,6 +83,11 @@ public partial class CuteFunctions
     // Review id -> location number, for testimonials accepted so far in this run.
     private static readonly ConcurrentDictionary<string, string> _testimonialIdsInRun = [];
 
+    // Changed-only run: reviews with consumer activity since this time; null for a full run.
+    private static DateTime? _reviewChangedSince;
+
+    private static IReadOnlySet<string>? _changedLocationNumbers;
+
     private static readonly JsonSerializerSettings _uberallJsonSettings = new() { DateParseHandling = DateParseHandling.None };
 
     /// <summary>
@@ -78,21 +95,43 @@ public partial class CuteFunctions
     /// process, so the monthly job must not reuse last month's Uberall data.
     /// </summary>
     [ScriptMemberIgnore]
-    public static void StartGoogleReviewRun()
+    public static void StartGoogleReviewRun(DateTime? changedSinceUtc = null)
     {
         lock (_reviewRunLock)
         {
             _uberallLocations = null;
             _reviewLocations.Clear();
             _testimonialIdsInRun.Clear();
+            _reviewChangedSince = changedSinceUtc;
+            _changedLocationNumbers = null;
         }
+    }
+
+    /// <summary>The start of the window of a changed-only run, or null for a full run.</summary>
+    [ScriptMemberIgnore]
+    public static DateTime? GoogleReviewChangedSince => _reviewChangedSince;
+
+    /// <summary>
+    /// The look-back window, in hours, when the prompt asks for a changed-only run:
+    /// {{ cute.google_reviews dataLocation "changed" }} (48 hours) or "changed:72". Null for a full run.
+    /// </summary>
+    [ScriptMemberIgnore]
+    public static int? GetGoogleReviewChangedLookbackHours(string? prompt)
+    {
+        var match = _reviewChangedMode.Match(prompt ?? string.Empty);
+
+        if (!match.Success) return null;
+
+        return match.Groups[1].Success && int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var hours) && hours > 0
+            ? hours
+            : ReviewChangedDefaultLookbackHours;
     }
 
     /// <summary>
     /// The reviews the model must check for one centre, one JSON object per line ({id, date, text}).
     /// Never includes the rating or the author. Scriban: {{ cute.google_reviews dataLocation }}
     /// </summary>
-    public static string GoogleReviews(object location)
+    public static string GoogleReviews(object location, string? mode = null)
     {
         var entry = ToReviewEntry(location);
 
@@ -207,9 +246,34 @@ public partial class CuteFunctions
             return $"closed on {closed:yyyy-MM-dd}";
         }
 
+        // A draft caught before its number is saved: leave it for the next run rather than stop this one.
+        var locationNumber = entry["locationNumber"]?.ToString().Trim();
+        if (string.IsNullOrEmpty(locationNumber))
+        {
+            return "no location number";
+        }
+
+        // Changed-only run: a centre that already has a snapshot is refreshed only when one of its
+        // Google reviews has had consumer activity in the window. A centre with no snapshot yet always runs.
+        if (_reviewChangedSince is not null && HasReviewSnapshot(entry) && !GetChangedLocationNumbers().Contains(locationNumber))
+        {
+            return ReviewNoRecentActivity;
+        }
+
         var review = GetReviewLocation(entry);
 
         return review.Status == ReviewLocationStatus.Ready ? null : review.Detail;
+    }
+
+    private static bool HasReviewSnapshot(JObject entry) =>
+        entry[ReviewSnapshotField] is JObject snapshot && snapshot.HasValues;
+
+    private static IReadOnlySet<string> GetChangedLocationNumbers()
+    {
+        lock (_reviewRunLock)
+        {
+            return _changedLocationNumbers ??= FetchChangedUberallIdentifiers(_reviewChangedSince!.Value).GetAwaiter().GetResult();
+        }
     }
 
     [ScriptMemberIgnore]
@@ -708,6 +772,86 @@ public partial class CuteFunctions
         }
 
         return byIdentifier.ToDictionary(kv => kv.Key, kv => new UberallLocationMatch(kv.Key, kv.Value), StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// The Uberall identifiers (our location numbers) of every centre with a Google review that had
+    /// consumer activity since <paramref name="sinceUtc"/>: a new review, an author's edit or a new
+    /// comment. One account-wide, paged search. Deleted reviews never appear here, so the full run
+    /// still has to run regularly.
+    /// </summary>
+    internal static async Task<IReadOnlySet<string>> FetchChangedUberallIdentifiers(DateTime sinceUtc)
+    {
+        const int pageSize = 50;
+
+        var sinceMs = new DateTimeOffset(DateTime.SpecifyKind(sinceUtc, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
+        var identifiers = new HashSet<string>(StringComparer.Ordinal);
+        var seenPointIds = new HashSet<string>(StringComparer.Ordinal);
+        Dictionary<long, string>? identifierById = null;
+        var reported = 0;
+
+        for (var page = 1; ; page++)
+        {
+            var json = await GetUberall($"/api/datapoints?dataPointTypes=REVIEW&directoryTypes=GOOGLE&minThreadActionDate={sinceMs}&max={pageSize}&page={page}");
+
+            var inbox = json.SelectToken("response.inbox") as JObject
+                ?? throw new UberallApiException(200, "response.inbox missing from the datapoints response");
+
+            if (inbox["count"]?.Type == JTokenType.Integer) reported = inbox["count"]!.Value<int>();
+
+            if (reported > ReviewChangedMaxPoints)
+            {
+                throw new UberallApiException(200,
+                    $"{reported} Google reviews changed since {sinceUtc:yyyy-MM-dd HH:mm}Z: Uberall looks to have ignored the date filter. Run the full review job instead.");
+            }
+
+            var points = inbox["dataPoints"] as JArray ?? [];
+
+            foreach (var point in points.OfType<JObject>())
+            {
+                var pointId = point["id"]?.ToString().Trim();
+                if (string.IsNullOrEmpty(pointId) || !seenPointIds.Add(pointId)) continue;
+
+                var identifier = ReviewPointLocationIdentifier(point, () => identifierById ??= UberallIdentifiersById());
+
+                if (identifier is null)
+                {
+                    throw new UberallApiException(200,
+                        $"Uberall review {pointId} names no location (fields: {string.Join(", ", point.Properties().Select(p => p.Name))}), so the changed centres can't be found.");
+                }
+
+                identifiers.Add(identifier);
+            }
+
+            if (points.Count == 0 || seenPointIds.Count >= reported) break;
+        }
+
+        return identifiers;
+    }
+
+    // A data point names its location as location { id, identifier } or as locationId / locationIdentifier.
+    internal static string? ReviewPointLocationIdentifier(JObject point, Func<IReadOnlyDictionary<long, string>> identifierById)
+    {
+        var location = point["location"] as JObject;
+
+        var identifier = (location?["identifier"] ?? point["locationIdentifier"])?.ToString().Trim();
+        if (!string.IsNullOrEmpty(identifier)) return identifier;
+
+        var idToken = location?["id"] ?? point["locationId"] ?? (point["location"]?.Type == JTokenType.Integer ? point["location"] : null);
+        if (idToken is null || !long.TryParse(idToken.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var id)) return null;
+
+        // A location outside our identifiers (no identifier in Uberall) changes nothing we store.
+        return identifierById().TryGetValue(id, out var byId) ? byId : $"uberall:{id}";
+    }
+
+    private static Dictionary<long, string> UberallIdentifiersById()
+    {
+        var byId = new Dictionary<long, string>();
+        foreach (var match in GetUberallLocations().Values)
+        {
+            foreach (var id in match.UberallIds) byId.TryAdd(id, match.Identifier);
+        }
+        return byId;
     }
 
     internal static async Task<UberallReviewFetch> FetchUberallReviews(long uberallId)

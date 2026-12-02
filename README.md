@@ -833,7 +833,7 @@ Prompts can call two Google-backed functions so the model works from verified pl
 | `{{ cute.nearby_areas lat lon [radius_km=1] [exclude_entry_id] }}` | The `areaName` values used by IWG centres within `radius_km`, with how many centres use each, the nearest one, and whether Google confirms this centre is inside it. Used by the area job to reuse a nearby centre's area with the same spelling. Needs the Geocoding API. |
 | `{{ cute.nearby_car_parks lat lon [radius_m=3219] [language_code] }}` | Up to 12 operational car parks within `radius_m` (2 miles maximum, straight-line), nearest walk first, each with its Google place id, type, address, and walking distance and time to the centre. |
 | `{{ cute.nearby_facilities lat lon [radius_m=1609] [language_code] }}` | Cafes, restaurants, bars and gyms within `radius_m` (1 mile maximum, straight-line): up to 20 of each, most popular first, each with its Google place id, type, rating, review count, price level and distance. A place found under several types is listed once. |
-| `{{ cute.google_reviews dataLocation }}` | The centre's Google reviews from Uberall that the model must check, one JSON object per line (`id`, `date`, `text`). Never includes the rating or the author. Needs `locationNumber` in the query. |
+| `{{ cute.google_reviews dataLocation ["changed[:hours]"] }}` | The centre's Google reviews from Uberall that the model must check, one JSON object per line (`id`, `date`, `text`). Never includes the rating or the author. Needs `locationNumber` in the query. With `"changed"` the run is a changed-only run (see below). |
 | `{{ cute.review_building_facts dataLocation }}` | Name, address, 24/7 access, amenity names and up to 10 transit items, for the model to check reviews against. Nothing personal. |
 
 Set a `cuteContentGenerate` entry's `deploymentModel` to `template` to skip the model: the rendered prompt is written to the field as-is (used by `DataLocation.AllLocations.GoogleName`).
@@ -914,6 +914,14 @@ Unlike the other generate jobs, it refreshes the value on every run instead of o
 6. **Write.** An entry is skipped if the snapshot is unchanged (ignoring `fetchedAt` and `evaluatedAt`), and refused if it has unpublished changes, is archived or was never published, so an editor's draft is never pushed live. The publish step publishes only the entries this run wrote.
 
 Take-downs are review ids in the centre's `googleBusinessReviewExclusions` field (a list; use the testimonial's `id` from `googleBusinessReviewSnapshot`). The query must select that field, even when it is empty: if it is missing the run stops rather than risk showing a removed review. Publish the centre after adding an id (the job refuses entries with unpublished changes), then re-run the job for that centre with `--target-entry-key <dataLocation key>` to remove the review straight away.
+
+**Daily changed-only run.** A full run checks every visible centre (about 9 hours for 6,400 centres, mostly model calls). A generate entry whose prompt uses `{{ cute.google_reviews dataLocation "changed" }}` instead refreshes only the centres that need it:
+
+- one account-wide Uberall search (`minThreadActionDate`) finds the centres whose Google reviews had consumer activity (a new review, an author's edit, a new comment) in the last 48 hours, or the hours given as `"changed:72"`; two days, so one missed night is still caught;
+- those centres, and any centre with no snapshot yet, run as in a full run;
+- every other centre is left unchanged and counted as `no new review activity` in the run summary (not listed line by line).
+
+Deleted reviews don't show up in that search, so keep the full run on a regular schedule (weekly or monthly) alongside the daily one. If Uberall returns more than 20,000 changed reviews the date filter has been ignored, and the run stops rather than page the whole account.
 
 The stored value looks like this:
 

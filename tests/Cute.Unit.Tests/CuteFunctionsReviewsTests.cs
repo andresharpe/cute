@@ -525,4 +525,94 @@ public class CuteFunctionsReviewsTests
 
         GenerateBulkAction.IsCleanlyPublished(sys, out _).Should().Be(expected);
     }
+
+    // ---- Changed-only runs ------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("{{ cute.google_reviews dataLocation }}", null)]
+    [InlineData("{{ cute.google_reviews dataLocation \"changed\" }}", 48)]
+    [InlineData("{{ cute.google_reviews dataLocation 'changed:72' }}", 72)]
+    [InlineData("{{ cute.google_reviews   dataLocation \"changed:0\" }}", 48)]
+    public void ChangedLookback_ComesFromThePrompt(string prompt, int? expected) =>
+        CuteFunctions.GetGoogleReviewChangedLookbackHours(prompt).Should().Be(expected);
+
+    private static string ChangedPage(int page, int count, params JObject[] points) => new JObject
+    {
+        ["status"] = "SUCCESS",
+        ["response"] = new JObject
+        {
+            ["inbox"] = new JObject { ["page"] = page, ["pageSize"] = 50, ["count"] = count, ["dataPoints"] = new JArray(points) },
+        },
+    }.ToString();
+
+    private static JObject Point(long id, JObject location) => new() { ["id"] = id, ["rating"] = 5, ["location"] = location };
+
+    [Fact]
+    public async Task FetchChanged_SearchesTheWholeAccountSinceTheWindow_AndNamesTheCentres()
+    {
+        var since = new DateTime(2026, 11, 30, 21, 30, 0, DateTimeKind.Utc);
+        var fake = UseUberall(r => r.RequestUri!.AbsolutePath == "/api/locations"
+            ? Json(Locations((11, "98"), (12, "5389")))
+            : r.RequestUri!.Query.Contains("page=1")
+                ? Json(ChangedPage(1, 3, Point(1, new JObject { ["id"] = 11 }), Point(2, new JObject { ["identifier"] = "6106" })))
+                : Json(ChangedPage(2, 3, Point(3, new JObject { ["id"] = 99 }))));
+
+        var changed = await CuteFunctions.FetchChangedUberallIdentifiers(since);
+
+        changed.Should().BeEquivalentTo(["98", "6106", "uberall:99"]);
+        var search = fake.Requests.First(r => r.RequestUri!.AbsolutePath == "/api/datapoints").RequestUri!.Query;
+        search.Should().Contain($"minThreadActionDate={new DateTimeOffset(since).ToUnixTimeMilliseconds()}")
+            .And.Contain("dataPointTypes=REVIEW").And.Contain("directoryTypes=GOOGLE").And.NotContain("locationIds");
+    }
+
+    [Fact]
+    public async Task FetchChanged_Stops_WhenTheDateFilterIsIgnored_OrAReviewNamesNoLocation()
+    {
+        UseUberall(_ => Json(ChangedPage(1, CuteFunctions.ReviewChangedMaxPoints + 1, Point(1, new JObject { ["identifier"] = "98" }))));
+        var tooMany = () => CuteFunctions.FetchChangedUberallIdentifiers(Now.AddDays(-2));
+        await tooMany.Should().ThrowAsync<Exception>().WithMessage("*ignored the date filter*");
+
+        UseUberall(_ => Json(ChangedPage(1, 1, new JObject { ["id"] = 1, ["rating"] = 5 })));
+        var unnamed = () => CuteFunctions.FetchChangedUberallIdentifiers(Now.AddDays(-2));
+        await unnamed.Should().ThrowAsync<Exception>().WithMessage("*names no location*");
+    }
+
+    [Fact]
+    public void ChangedRun_SkipsCentresWithASnapshotAndNothingNew_ButRunsNewCentres()
+    {
+        var fake = UseUberall(r => r.RequestUri!.AbsolutePath == "/api/locations"
+            ? Json(Locations((11, "98"), (12, "5389"), (13, "6106")))
+            : r.RequestUri!.Query.Contains("minThreadActionDate")
+                ? Json(ChangedPage(1, 1, Point(1, new JObject { ["id"] = 11 })))
+                : Json(Page(1, 3, ("101", 5), ("102", 5), ("103", 4))));
+        CuteFunctions.StartGoogleReviewRun(Now.AddHours(-48));
+
+        const string snapshot = """ "googleBusinessReviewSnapshot": { "source": "Google reviews via Uberall" } """;
+        CuteFunctions.GetGoogleReviewSkipReason(JObject.Parse($$"""{ "locationNumber": 98, {{snapshot}}, "googleBusinessReviewExclusions": null }"""), Now)
+            .Should().BeNull("98 had a review in the window");
+        CuteFunctions.GetGoogleReviewSkipReason(JObject.Parse($$"""{ "locationNumber": 5389, {{snapshot}}, "googleBusinessReviewExclusions": null }"""), Now)
+            .Should().Be(CuteFunctions.ReviewNoRecentActivity);
+        CuteFunctions.GetGoogleReviewSkipReason(JObject.Parse("""{ "locationNumber": 6106, "googleBusinessReviewSnapshot": null, "googleBusinessReviewExclusions": null }"""), Now)
+            .Should().BeNull("a centre with no snapshot yet always runs");
+        CuteFunctions.GetGoogleReviewSkipReason(JObject.Parse("""{ "locationNumber": null, "googleBusinessReviewExclusions": null }"""), Now)
+            .Should().Be("no location number");
+
+        fake.Requests.Count(r => r.RequestUri!.Query.Contains("minThreadActionDate")).Should().Be(1, "the account-wide search runs once per run");
+        fake.Requests.Count(r => r.RequestUri!.Query.Contains("locationIds=12")).Should().Be(0, "5389's reviews are never fetched");
+
+        CuteFunctions.StartGoogleReviewRun();
+        CuteFunctions.GetGoogleReviewSkipReason(JObject.Parse($$"""{ "locationNumber": 5389, {{snapshot}}, "googleBusinessReviewExclusions": null }"""), Now)
+            .Should().BeNull("a full run checks every centre");
+    }
+
+    [Fact]
+    public void GoogleReviews_AcceptsTheChangedArgument()
+    {
+        UseUberall(r => r.RequestUri!.AbsolutePath == "/api/locations"
+            ? Json(Locations((1, "98")))
+            : Json(Page(1, 3, ("101", 5), ("102", 5), ("103", 4))));
+
+        Render("{{ cute.google_reviews dataLocation \"changed\" }}", JObject.Parse("""{ "locationNumber": 98, "googleBusinessReviewExclusions": null }"""))
+            .Should().Contain("\"id\":\"101\"");
+    }
 }
