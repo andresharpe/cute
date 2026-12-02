@@ -148,6 +148,7 @@ public class GenerateBulkAction(
             var queryResult = new JArray();
             var totalRead = 0;
             var reviewSkips = new List<string>();
+            var reviewChecked = 0;
             await foreach (var entry in GetQueryData(cuteContentGenerateEntry, searchKey))
             {
                 progressUpdater?.Invoke(queryResult.Count, ++totalRead);
@@ -163,9 +164,10 @@ public class GenerateBulkAction(
                 if (isReviewJob)
                 {
                     // Sorting centres fetches each one's reviews from Uberall (about 2 calls a second): show it moving.
-                    if (totalRead % 250 == 0)
+                    // Its own count: totalRead only moves when there is a progress bar.
+                    if (++reviewChecked % 250 == 0)
                     {
-                        displayActions.DisplayDim?.Invoke($"Checked {totalRead} centres: {queryResult.Count} to evaluate, {reviewSkips.Count} left unchanged...");
+                        displayActions.DisplayDim?.Invoke($"Checked {reviewChecked} centres: {queryResult.Count} to evaluate, {reviewSkips.Count} left unchanged...");
                     }
 
                     var skipReason = CuteFunctions.GetGoogleReviewSkipReason(entry, DateTime.UtcNow);
