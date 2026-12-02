@@ -135,7 +135,7 @@ public class GenerateBulkAction(
         if (isReviewJob)
         {
             PublishOnlyUpdatedEntries = true;
-            PrepareGoogleReviewRun();
+            PrepareGoogleReviewRun(cuteContentGenerateEntryLocalized.GetBasicEntry(defaultLocaleCode, defaultLocaleCode), displayActions);
         }
 
         foreach (var locale in locales)
@@ -166,7 +166,11 @@ public class GenerateBulkAction(
                     if (skipReason is not null)
                     {
                         reviewSkips.Add(skipReason);
-                        displayActions.DisplayDim?.Invoke($"[{entry["key"]}] left unchanged: {skipReason}");
+                        // In a changed-only run most centres have nothing new: count them, don't list them.
+                        if (skipReason != CuteFunctions.ReviewNoRecentActivity)
+                        {
+                            displayActions.DisplayDim?.Invoke($"[{entry["key"]}] left unchanged: {skipReason}");
+                        }
                         continue;
                     }
                 }
@@ -1601,11 +1605,23 @@ public class GenerateBulkAction(
     internal static bool UsesGoogleReviews(CuteContentGenerate cuteContentGenerateEntry) =>
         cuteContentGenerateEntry.Prompt?.Contains("cute.google_reviews", StringComparison.Ordinal) == true;
 
-    private void PrepareGoogleReviewRun()
+    private void PrepareGoogleReviewRun(CuteContentGenerate cuteContentGenerateEntry, DisplayActions displayActions)
     {
         CuteFunctions.ContentfulConnection = _contentfulConnection;
         ConfigureUberallApiKey();
-        CuteFunctions.StartGoogleReviewRun();
+
+        // {{ cute.google_reviews dataLocation "changed" }} (or "changed:72"): refresh only centres with
+        // review activity in the window, plus centres with no snapshot yet. The full run catches deletions.
+        var lookbackHours = CuteFunctions.GetGoogleReviewChangedLookbackHours(cuteContentGenerateEntry.Prompt);
+        var changedSince = lookbackHours is null ? (DateTime?)null : DateTime.UtcNow.AddHours(-lookbackHours.Value);
+
+        CuteFunctions.StartGoogleReviewRun(changedSince);
+
+        if (changedSince is not null)
+        {
+            displayActions.DisplayFormatted?.Invoke($"Changed-only run: centres with Google review activity since {changedSince:yyyy-MM-dd HH:mm}Z ({lookbackHours} hours), and centres with no snapshot yet.");
+            displayActions.DisplayBlankLine?.Invoke();
+        }
     }
 
     private void ConfigureUberallApiKey()
